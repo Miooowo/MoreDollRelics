@@ -5,6 +5,15 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
 ---
+## [Unreleased]
+
+### 修复 (Fixed)
+- 修复 `DollRoomSpawnPatch` 误挂钩 `EventSynchronizer.GetLocalEvent` / `GetEventForPlayer` 并在第二幕将已启动事件替换为 canonical `DollRoom` 的问题，解决「药水快递员」事件异常及在假商人事件中使用「污浊药水」崩溃（`CanonicalModelException` / `InvalidCastException`）的问题；改为挂钩 `Hook.ModifyNextEvent`，并修正问号房去重键（使用 `ActFloor`、`TotalFloor`、`CurrentMapCoord`）及补充 `VisitedEventIds` 判断。
+
+### 移除 (Removed)
+- 移除重复且同样误挂钩 `EventSynchronizer` 的 `JuzuBraceletDollRoomBuffPatch`（佛珠手链第二幕问号房概率加成已由 `DollRoomSpawnPatch` 统一处理）。
+
+---
 ## [v0.9.0-beta 2026-11-16]
 
 ### 新增 (Added)

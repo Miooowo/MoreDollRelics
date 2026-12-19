@@ -1,12 +1,13 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
+using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Logging;
+using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Events;
 using MegaCrit.Sts2.Core.Random;
@@ -22,7 +23,7 @@ namespace MoreDollRelics.src.Patches;
 /// 3) 每有一个玩偶主人玩家参与本局，第二幕问号房额外 +10%。
 /// 4) 玩偶室本局只触发一次（触发后不再加权/强制）。
 /// </summary>
-[HarmonyPatch]
+[HarmonyPatch(typeof(Hook), nameof(Hook.ModifyNextEvent))]
 internal static class DollRoomSpawnPatch
 {
 	private const decimal BeadFailBonusChance = 0.15m;
@@ -58,70 +59,37 @@ internal static class DollRoomSpawnPatch
 		public string? LastCountedEliteRoomKey;
 	}
 
-	[HarmonyTargetMethods]
-	private static IEnumerable<MethodBase> TargetEventSelectionMethods()
-	{
-		foreach (string typeName in new[]
-		         {
-			         "MegaCrit.Sts2.Core.Multiplayer.Game.EventSynchronizer",
-			         "MegaCrit.Sts2.Core.Odds.UnknownMapPointOdds",
-			         "MegaCrit.Sts2.Core.Events.EventOdds",
-			         "MegaCrit.Sts2.Core.Events.EventSelector"
-		         })
-		{
-			Type? type = AccessTools.TypeByName(typeName);
-			if (type == null)
-				continue;
-
-			foreach (MethodInfo method in AccessTools.GetDeclaredMethods(type))
-			{
-				if (!typeof(EventModel).IsAssignableFrom(method.ReturnType))
-					continue;
-				if (!method.Name.Contains("Event", StringComparison.OrdinalIgnoreCase)
-				    && !method.Name.Contains("Roll", StringComparison.OrdinalIgnoreCase)
-				    && !method.Name.Contains("Pick", StringComparison.OrdinalIgnoreCase)
-				    && !method.Name.Contains("Choose", StringComparison.OrdinalIgnoreCase)
-				    && !method.Name.Contains("Select", StringComparison.OrdinalIgnoreCase))
-					continue;
-				yield return method;
-			}
-		}
-	}
-
-	[HarmonyPrepare]
-	private static bool Prepare()
-	{
-		bool hasTargets = TargetEventSelectionMethods().Any();
-		if (!hasTargets)
-			Log.Warn("[MoreDollRelics] DollRoomSpawnPatch skipped: no compatible target methods found.");
-		return hasTargets;
-	}
-
 	[HarmonyPostfix]
-	private static void EventSelectionPostfix(object __instance, object[] __args, ref EventModel __result)
+	private static void ModifyNextEventPostfix(IRunState runState, ref EventModel __result)
 	{
-		if (__result == null)
+		if (__result == null || runState is not RunState concreteRunState)
 			return;
-		if (!TryResolveRunState(__instance, __args, out RunState? runState) || runState == null)
+		if (concreteRunState.CurrentActIndex != 1)
 			return;
-		if (runState.CurrentActIndex != 1)
+		if (concreteRunState.CurrentMapPoint?.PointType != MapPointType.Unknown)
 			return;
 
-		DollRoomSpawnState state = StateByRun.GetOrCreateValue(runState);
-		string roomKey = BuildRoomKey(runState);
-		bool isNewQuestionRoom = !string.Equals(state.LastQuestionRoomKey, roomKey, StringComparison.Ordinal);
-		if (isNewQuestionRoom)
+		DollRoomSpawnState state = StateByRun.GetOrCreateValue(concreteRunState);
+		if (state.DollRoomSpawnedThisRun || HasVisitedDollRoom(concreteRunState))
 		{
-			state.LastQuestionRoomKey = roomKey;
-			state.Act2QuestionRoomsSeen++;
+			MarkDollRoomSpawned(state);
+			return;
 		}
 
-		if (state.DollRoomSpawnedThisRun)
+		string roomKey = BuildRoomKey(concreteRunState);
+		if (string.Equals(state.LastQuestionRoomKey, roomKey, StringComparison.Ordinal))
 			return;
+		state.LastQuestionRoomKey = roomKey;
+		state.Act2QuestionRoomsSeen++;
 
-		bool selectedDollRoom = IsDollRoom(__result);
-		int act1EliteWins = GetAct1EliteVictories(runState, state);
-		bool forceFirstQuestionRoom = isNewQuestionRoom && state.Act2QuestionRoomsSeen == 1 && act1EliteWins >= 3;
+		if (IsDollRoom(__result))
+		{
+			MarkDollRoomSpawned(state);
+			return;
+		}
+
+		int act1EliteWins = GetAct1EliteVictories(concreteRunState, state);
+		bool forceFirstQuestionRoom = state.Act2QuestionRoomsSeen == 1 && act1EliteWins >= 3;
 		if (forceFirstQuestionRoom)
 		{
 			__result = ModelDb.Event<DollRoom>();
@@ -129,21 +97,15 @@ internal static class DollRoomSpawnPatch
 			return;
 		}
 
-		if (selectedDollRoom)
-		{
-			MarkDollRoomSpawned(state);
-			return;
-		}
-
-		decimal chance = ComputeExtraChance(runState, state);
-		if (chance > 0m && RollChance(runState, chance))
+		decimal chance = ComputeExtraChance(concreteRunState, state);
+		if (chance > 0m && RollChance(concreteRunState, chance))
 		{
 			__result = ModelDb.Event<DollRoom>();
 			MarkDollRoomSpawned(state);
 			return;
 		}
 
-		if (HasJuzuBracelet(runState))
+		if (HasJuzuBracelet(concreteRunState))
 			state.Act2BeadFailStacks++;
 	}
 
@@ -235,6 +197,9 @@ internal static class DollRoomSpawnPatch
 		state.DollRoomSpawnedThisRun = true;
 		state.Act2BeadFailStacks = 0;
 	}
+
+	private static bool HasVisitedDollRoom(RunState runState) =>
+		runState.VisitedEventIds.Contains(ModelDb.Event<DollRoom>().Id);
 
 	private static bool IsDollRoom(EventModel eventModel) =>
 		eventModel is DollRoom || eventModel.GetType().Name.Equals("DollRoom", StringComparison.Ordinal);
@@ -350,32 +315,10 @@ internal static class DollRoomSpawnPatch
 
 	private static string BuildRoomKey(RunState runState)
 	{
-		var parts = new List<string>(6)
-		{
-			runState.CurrentActIndex.ToString(CultureInfo.InvariantCulture)
-		};
-
-		foreach (string name in new[] { "CurrentFloor", "Floor", "CurrentMapY", "MapY", "CurrentNodeY" })
-		{
-			if (TryReadIntByNames(runState, out int value, name))
-			{
-				parts.Add(value.ToString(CultureInfo.InvariantCulture));
-				break;
-			}
-		}
-
-		foreach (string name in new[] { "CurrentMapX", "MapX", "CurrentNodeX" })
-		{
-			if (TryReadIntByNames(runState, out int value, name))
-			{
-				parts.Add(value.ToString(CultureInfo.InvariantCulture));
-				break;
-			}
-		}
-
-		object? room = GetPropertyValue(runState, "CurrentRoom", "Room");
-		parts.Add(room?.GetType().Name ?? "UnknownRoom");
-		return string.Join(":", parts);
+		string coord = runState.CurrentMapCoord is MapCoord mapCoord
+			? $"{mapCoord.col},{mapCoord.row}"
+			: "none";
+		return $"{runState.CurrentActIndex}:{runState.ActFloor}:{runState.TotalFloor}:{coord}";
 	}
 
 	private static string NormalizePlayerName(string name)
